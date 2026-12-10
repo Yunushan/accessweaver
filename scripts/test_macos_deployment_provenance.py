@@ -23,7 +23,7 @@ class DeploymentProvenanceContracts(unittest.TestCase):
             root=Path(folder);self.fixture(root);authenticated=[]
             def auth(path,bundle,commit,ref,gh):
                 self.assertNotEqual(path.parent,root);self.assertEqual(bundle.parent,path.parent);authenticated.append(path.name)
-            def parse(private,*args):
+            def parse(private,*args,**kwargs):
                 self.assertEqual(set(authenticated),set(subjects("amd64")))
                 name=next(n for n in subjects("amd64") if n.endswith(".pkg"));(root/name).write_bytes(b"changed outside snapshot")
                 self.assertEqual((private/name).read_bytes(),b"not parsed before authentication")

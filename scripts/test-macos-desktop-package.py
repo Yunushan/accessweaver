@@ -53,6 +53,8 @@ def main(product_mode=False):
     if product_mode:require(os.environ.get("ACCESSWEAVER_DISPOSABLE_MACOS_PRODUCT_RECOVERY_TEST")=="1","Explicit disposable product write-fault opt-in required")
     source=os.environ.get("GITHUB_SHA","");arch=os.environ.get("ACCESSWEAVER_MACOS_INSTALLER_ARCH","")
     require(re.fullmatch("[a-f0-9]{40}",source) is not None and arch in ("amd64","arm64"),"Missing native desktop source/architecture")
+    run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT","")
+    require(re.fullmatch(r"[1-9][0-9]{0,19}",run_attempt) is not None,"Missing native desktop run attempt")
     require(subprocess.check_output(["git","rev-parse","HEAD"],cwd=REPO,text=True).strip()==source and not subprocess.check_output(["git","status","--porcelain","--untracked-files=no"],cwd=REPO).strip(),"Clean exact-source checkout required")
     base=REPO/"build/macos-deployment-checks"/arch;core={};desktop={};receipt_ids={PACKAGE_ID,DESKTOP_ID}
     for version in VERSIONS:
@@ -441,6 +443,7 @@ def main(product_mode=False):
             if trace.tb_frame.f_code.co_filename==__file__:failure_line=trace.tb_lineno
             trace=trace.tb_next
     report={"schemaVersion":1,"sourceCommit":source,"runID":os.environ["GITHUB_RUN_ID"],"target":"darwin/"+arch,"stage":stage,"passed":complete,"failureType":failure,"failureSourceLine":failure_line,"operations":operations,"selections":selections,"launchServices":ls,"deactivation":deactivation,"corePackageSHA256":{v:core[v]["report"]["packageSHA256"] for v in VERSIONS},"desktopRecordSHA256":{v:digest(desktop[v]["record"]) for v in VERSIONS},"desktopPackageSHA256":{v:{role:c["sha256"] for role,c in desktop[v]["components"].items()} for v in VERSIONS},"actualOrderedComponentsExecuted":complete,"publicAppAndProtectedRegistrationsVerified":complete,"coreUpgradeWithPublicEntryVerified":complete,"actualUserDataAndContainerProtectionPreserved":complete,"ownedFixturesRemoved":cleaned,"installedProductCodeExecutedAsRoot":False,"publisherSignatureVerified":False,"notarized":False,"finderInteractiveQualificationComplete":False,"singleProductDistributionQualified":False,"productUninstallQualified":False,"managedEndpointQualified":False,"productionQualificationComplete":False}
+    report["runAttempt"]=run_attempt
     if product_mode:
         report.update({"lastRemovalInspection":last_removal_inspection,"removalInspections":removal_inspections,"lifecycleKind":"single-product","actualSingleProductLifecycleVerified":complete,"productPackageSHA256":{v:p["sha256"] for v,p in products.items()},"installerLogging":installer_logging})
         if not complete:
@@ -452,6 +455,7 @@ def main(product_mode=False):
 
     if product_mode:
         recovery_report={"schemaVersion":1,"sourceCommit":source,"runID":os.environ["GITHUB_RUN_ID"],"target":"darwin/"+arch,"version":VERSIONS[1],"stage":stage,"passed":complete,"failureType":failure,"failureSourceLine":failure_line,"corePackageSHA256":core[VERSIONS[1]]["report"]["packageSHA256"],"productPackageSHA256":products[VERSIONS[1]]["sha256"],"helperSHA256":core[VERSIONS[1]]["report"]["helperSHA256"],"cases":recovery_cases,"lastHelper":last_recovery_helper,"actualPackageHelperWriteFaultsVerified":complete,"explicitAbandonmentAndWholeProductRetryVerified":complete,"retainedPartialCopiesPreservedUntilOwnedCleanup":complete,"ownedFixturesRemoved":cleaned,"installedProductCodeExecutedAsRoot":False,"hostFilesystemPressureApplied":False,"actualInstallerProcessTerminated":False,"actualPowerLossTested":False,"productUninstallQualified":False,"wholeProductInterruptionRecoveryQualified":False,"productionQualificationComplete":False}
+        recovery_report["runAttempt"]=run_attempt
         (base/"product-recovery-artifact.json").write_text(json.dumps(recovery_report,indent=2)+"\n",encoding="utf-8")
     (base/("product-lifecycle-artifact.json" if product_mode else "desktop-lifecycle-artifact.json")).write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
     require(complete,"Native public desktop acceptance failed at "+stage+"; owned state retained")

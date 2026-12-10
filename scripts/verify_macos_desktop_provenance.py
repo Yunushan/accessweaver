@@ -15,7 +15,7 @@ from macos_launcher import archive_name,inspect_launcher
 from macos_product import component_inputs,product_name,product_members,inspect_product,product_sbom,expanded_inventory
 from macos_package_archive import flat_members,cpio,inflate
 from sbom import validate,prop_map
-from verify_macos_deployment_provenance import VERSIONS,subjects as core_subjects,validate_packages,copy_subject,check_rejections as shared_rejections
+from verify_macos_deployment_provenance import DEFAULT_GO_VERSION,VERSIONS,subjects as core_subjects,validate_packages,copy_subject,check_rejections as shared_rejections
 from verify_release_provenance import BUNDLE_NAME as PROVENANCE_BUNDLE,REPOSITORY,validate_identity,verification_command as portable_command
 from verify_release_rebuild import snapshot
 
@@ -49,9 +49,26 @@ def verification_command(path,bundle,commit,ref,gh="gh"):
     command=portable_command(path,bundle,commit,ref,gh);command[command.index("--signer-workflow")+1]=WORKFLOW;return command
 
 
-def authenticate(path,bundle,commit,ref,gh):
-    try:subprocess.run(verification_command(path,bundle,commit,ref,gh),check=True,capture_output=True,timeout=120)
+def validate_run_identity(run_id, run_attempt):
+    number = r"[1-9][0-9]{0,19}"
+    if run_id is not None or run_attempt is not None:
+        require(isinstance(run_id,str) and re.fullmatch(number,run_id),"Expected an approved GitHub Actions run ID")
+    if run_attempt is not None:
+        require(isinstance(run_attempt,str) and re.fullmatch(number,run_attempt),"Expected an approved GitHub Actions attempt")
+
+
+def authenticate(path,bundle,commit,ref,gh,*,run_id=None,run_attempt=None):
+    validate_run_identity(run_id,run_attempt)
+    command=verification_command(path,bundle,commit,ref,gh)
+    if run_id is not None:
+        command.extend(("--jq", ".[] | .verificationResult.signature.certificate.runInvocationURI"))
+    try:result=subprocess.run(command,check=True,capture_output=True,text=True,timeout=120)
     except subprocess.CalledProcessError as error:raise ValueError("Desktop cryptographic provenance verification failed") from error
+    if run_id is not None:
+        prefix = re.escape(f"https://github.com/{REPOSITORY}/actions/runs/{run_id}/attempts/")
+        attempt = re.escape(run_attempt) if run_attempt is not None else r"[1-9][0-9]{0,19}"
+        require(any(re.fullmatch(prefix+attempt,line) for line in result.stdout.splitlines()),
+                "Verified desktop attestation does not match the approved GitHub Actions run or attempt")
 
 
 def check_rejections(path,bundle,commit,ref,gh):
@@ -96,9 +113,15 @@ def validate_coordinated_application(root,commit,arch,identity,encoded,record,co
     return inspected
 
 
-def validate_contents(root,commit,arch):
+def validate_lifecycle_attempt(run_attempt,*reports):
+    if run_attempt is not None:
+        require(all(report.get("runAttempt")==run_attempt for report in reports),
+                "Desktop lifecycle reports do not match the approved GitHub Actions attempt")
+
+
+def validate_contents(root,commit,arch,*,run_attempt=None,go_version=DEFAULT_GO_VERSION):
     read=lambda name:json.loads((root/name).read_text(encoding="utf-8"))
-    cores,core_bindings,_=validate_packages(root,commit,arch);records={};public_bindings={};outputs=[];identities={};product_bindings={};product_helpers={}
+    cores,core_bindings,_=validate_packages(root,commit,arch,go_version=go_version);records={};public_bindings={};outputs=[];identities={};product_bindings={};product_helpers={}
     for version in VERSIONS:
         identity=read(version+"-BUILD-INFO.json");identities[version]=identity
         prefix="desktop-"+version+"-";require(read(prefix+"BUILD-INFO.json")==identity,"Public/core build identities differ")
@@ -170,12 +193,15 @@ def validate_contents(root,commit,arch):
         require(c.get("expectedCoreBuild")==expected_build and c.get("installationAndUserDataPreserved") is True and c.get("passed") is True and type(c.get("exitCode")) is int and (c["exitCode"]==0 if expected_build is not None else 1<=c["exitCode"]<=255) and type(c.get("elapsedMilliseconds")) is int and 0<=c["elapsedMilliseconds"]<=30000,"Public app selection/refusal differs")
     launched=life.get("launchServices",{});require(all(launched.get(k) is True for k in ("defaultNoArgumentLaunch","kernelImageAndOrdinaryOwnerVerified","dashboardHTTPVerified","privateProfileLockVerified","authenticatedSavedProfileVerified","installerRefusalWhileServingVerified","controllerRemainedRunning","cleanShutdownVerified","passed")) and type(launched.get("elapsedMilliseconds")) is int and 0<=launched["elapsedMilliseconds"]<=300000,"Actual LaunchServices controller acceptance incomplete")
     deactivated=life.get("deactivation",{});require(deactivated.get("generation")==3 and deactivated.get("state")=="inactive" and deactivated.get("operationRecordPublished") is True and deactivated.get("exitCode")==0 and type(deactivated.get("elapsedMilliseconds")) is int and 0<=deactivated["elapsedMilliseconds"]<=60000,"Public/core deactivation fence differs")
-    product_life=validate_product_lifecycle(read("product-lifecycle-artifact.json"),commit,arch,core_bindings,records,public_bindings,product_bindings,identities,str(life["runID"]))
-    removal_life=validate_product_removal_inspections(read("product-lifecycle-artifact.json").get("removalInspections"),{v:read(v+"-compiler-artifact.json") for v in VERSIONS},records,product_helpers)
+    product_report=read("product-lifecycle-artifact.json")
+    recovery_report=read("product-recovery-artifact.json")
+    validate_lifecycle_attempt(run_attempt,life,product_report,recovery_report)
+    product_life=validate_product_lifecycle(product_report,commit,arch,core_bindings,records,public_bindings,product_bindings,identities,str(life["runID"]))
+    removal_life=validate_product_removal_inspections(product_report.get("removalInspections"),{v:read(v+"-compiler-artifact.json") for v in VERSIONS},records,product_helpers)
     newest=VERSIONS[-1];newest_record=(root/("desktop-"+newest+"-DESKTOP-RECORD.json")).read_bytes()
     core_input=component_inputs(newest,arch,newest_record)[0][2]
     recovery_payload=cpio(inflate(flat_members((root/core_input).read_bytes())["Payload"],MAX_BYTES,31))
-    recovery_life=validate_product_recovery(read("product-recovery-artifact.json"),commit,arch,read(newest+"-compiler-artifact.json"),product_bindings[newest],recovery_payload,str(life["runID"]))
+    recovery_life=validate_product_recovery(recovery_report,commit,arch,read(newest+"-compiler-artifact.json"),product_bindings[newest],recovery_payload,str(life["runID"]))
     return {"productRemovalInspection":removal_life,"productWriteFaultRecovery":recovery_life,"productLifecycle":product_life,"lifecycleRunID":str(life["runID"]),"corePackages":cores,"desktop":outputs,"actualInstallerOperations":21,"actualCoreDeactivationOperations":1,"publicAppSelectionCases":5,"launchServicesDefaultControllerVerified":True,"productArchiveConstructionVerified":True,"singleProductLifecycleQualified":False,"finderInteractiveQualificationComplete":False,"singleProductDistributionQualified":False,"publisherSignatureVerified":False,"productionQualificationComplete":False}
 
 
@@ -286,30 +312,35 @@ def validate_product_recovery(value,commit,arch,core,product,payload,run_id):
 def limit(name):return 64<<20 if name.endswith(".pkg") else 16<<20 if name.endswith(".zip") or name==PROVENANCE_BUNDLE else 8<<20
 
 
-def stage(build_root,destination,commit,ref,arch,run_id=None):
+def stage(build_root,destination,commit,ref,arch,run_id=None,*,run_attempt=None,go_version=DEFAULT_GO_VERSION):
+    validate_run_identity(run_id,run_attempt)
     validate_identity(commit,ref);mapping=subjects(arch);destination.mkdir(mode=0o700)
     for name,relative in mapping.items():copy_subject(build_root/relative,destination/name,limit(name))
-    result=validate_contents(destination,commit,arch)
+    result=validate_contents(destination,commit,arch,run_attempt=run_attempt,go_version=go_version)
     if run_id is not None:require(result["lifecycleRunID"]==run_id,"Native desktop producer run differs")
     return {"producerValidation":result,"sourceCommit":commit,"cryptographicAuthenticationPerformed":False}
 
 
-def verify(directory,commit,ref,arch,gh="gh",rejections=False,run_id=None):
+def verify(directory,commit,ref,arch,gh="gh",rejections=False,run_id=None,*,run_attempt=None,go_version=DEFAULT_GO_VERSION):
+    validate_run_identity(run_id,run_attempt)
     validate_identity(commit,ref);names=set(subjects(arch))
     with tempfile.TemporaryDirectory(prefix="accessweaver-desktop-verify-") as temporary:
         root=Path(temporary);present=snapshot(directory,root,len(names)+1)
         require(present==names|{PROVENANCE_BUNDLE},"Desktop input inventory differs")
         for name in present:require((root/name).stat().st_size<=limit(name),"Desktop input exceeds budget")
-        for name in sorted(names):authenticate(root/name,root/PROVENANCE_BUNDLE,commit,ref,gh)
-        result=validate_contents(root,commit,arch)
+        for name in sorted(names):
+            authenticate(root/name,root/PROVENANCE_BUNDLE,commit,ref,gh,run_id=run_id,run_attempt=run_attempt)
+        result=validate_contents(root,commit,arch,run_attempt=run_attempt,go_version=go_version)
         if run_id is not None:require(result["lifecycleRunID"]==run_id,"Authenticated desktop native run differs")
         negative=check_rejections(root/next(n for n in sorted(names) if n.endswith(".pkg")),root/PROVENANCE_BUNDLE,commit,ref,gh) if rejections else None
-        return {"schemaVersion":1,"repository":REPOSITORY,"workflow":WORKFLOW,"sourceCommit":commit,"sourceRef":ref,"target":"darwin/"+arch,"subjectsVerified":len(names),"subjects":[{"file":n,"sha256":digest((root/n).read_bytes())} for n in sorted(names)],"authenticatedBeforeParsing":True,"hostedRunnerRequired":True,"desktop":result,"rejectionChecks":negative,"localTargetExecution":False,"publisherSignatureVerified":False,"notarized":False,"productionQualificationComplete":False}
+        invocation = {"attestationRunID":run_id} if run_id is not None else {}
+        if run_attempt is not None:invocation["attestationRunAttempt"]=run_attempt
+        return {"schemaVersion":1,"repository":REPOSITORY,"workflow":WORKFLOW,"sourceCommit":commit,"sourceRef":ref,"target":"darwin/"+arch,"subjectsVerified":len(names),"subjects":[{"file":n,"sha256":digest((root/n).read_bytes())} for n in sorted(names)],"authenticatedBeforeParsing":True,"hostedRunnerRequired":True,**invocation,"desktop":result,"rejectionChecks":negative,"localTargetExecution":False,"publisherSignatureVerified":False,"notarized":False,"productionQualificationComplete":False}
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument("directory",type=Path);p.add_argument("--source-commit",required=True);p.add_argument("--source-ref",required=True);p.add_argument("--architecture",choices=("amd64","arm64"),required=True);p.add_argument("--run-id");p.add_argument("--gh",default="gh");p.add_argument("--check-rejections",action="store_true");p.add_argument("--stage-build-root",type=Path);a=p.parse_args()
-    try:result=stage(a.stage_build_root,a.directory,a.source_commit,a.source_ref,a.architecture,a.run_id) if a.stage_build_root else verify(a.directory,a.source_commit,a.source_ref,a.architecture,a.gh,a.check_rejections,a.run_id)
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("directory",type=Path);p.add_argument("--source-commit",required=True);p.add_argument("--source-ref",required=True);p.add_argument("--architecture",choices=("amd64","arm64"),required=True);p.add_argument("--run-id");p.add_argument("--run-attempt",help="require this approved attempt on every subject and lifecycle report");p.add_argument("--go-version",default=DEFAULT_GO_VERSION,help="approved Go compiler, including the go prefix");p.add_argument("--gh",default="gh");p.add_argument("--check-rejections",action="store_true");p.add_argument("--stage-build-root",type=Path);a=p.parse_args()
+    try:result=stage(a.stage_build_root,a.directory,a.source_commit,a.source_ref,a.architecture,a.run_id,run_attempt=a.run_attempt,go_version=a.go_version) if a.stage_build_root else verify(a.directory,a.source_commit,a.source_ref,a.architecture,a.gh,a.check_rejections,a.run_id,run_attempt=a.run_attempt,go_version=a.go_version)
     except Exception as e:raise SystemExit("Desktop provenance refused: "+type(e).__name__)
     print(json.dumps(result,indent=2))
 

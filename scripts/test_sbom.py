@@ -7,11 +7,31 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sbom import generate, installer, json_stream, sha, validate
+from sbom import PUREGO, generate, installer, json_stream, module_licenses, sha, validate
 from verify_release import inspect_archive
 
 
 class SBOMTests(unittest.TestCase):
+    def test_purego_license_evidence_matches_the_selected_sources_and_version(self):
+        module = {"Path": PUREGO, "Version": "v0.11.2"}
+        own_notice = {"path": "licenses/purego-LICENSE", "sha256": "a" * 64}
+        go_notice = {"path": "licenses/Go-runtime-LICENSE", "sha256": "b" * 64}
+        records = [own_notice]
+        for package in ({"ImportPath": PUREGO, "SFiles": ["sys_amd64.s"]},
+                        {"ImportPath": PUREGO, "SFiles": ["sys_unix_arm64.s"]},
+                        {"ImportPath": PUREGO + "/internal/fakecgo", "GoFiles": ["go_darwin.go"]}):
+            with self.subTest(package=package):
+                self.assertEqual(module_licenses(module, [package], records, go_notice),
+                                 ([{"expression": "Apache-2.0 AND BSD-3-Clause"}], [own_notice, go_notice]))
+        ignored = {"ImportPath": PUREGO, "SFiles": ["sys_arm64.s"],
+                   "IgnoredGoFiles": ["wincallback.go"], "IgnoredOtherFiles": ["sys_unix_arm64.s"]}
+        self.assertEqual(module_licenses(module, [ignored], records, go_notice),
+                         ([{"license": {"id": "Apache-2.0"}}], [own_notice]))
+        selected = {"ImportPath": PUREGO, "SFiles": ["sys_unix_arm64.s"]}
+        self.assertEqual(module_licenses({**module, "Version": "unreviewed"}, [selected], records, go_notice),
+                         ([], [own_notice]))
+        self.assertEqual(records, [own_notice])
+
     def fixture(self):
         identity={"version":"0.1.0-alpha","commit":"a"*40,"sourceState":"clean","platform":"linux","arch":"amd64","goVersion":"go1.27.3","builtAt":"2026-11-01T00:00:00Z"}
         root={"bom-ref":"application","type":"application","name":"AccessWeaver","version":identity["version"],"hashes":[{"alg":"SHA-256","content":sha(b"binary")}],"properties":[{"name":"accessweaver:"+k,"value":v} for k,v in [("source-commit",identity["commit"]),("source-state","clean"),("target-os","linux"),("target-arch","amd64")]]}

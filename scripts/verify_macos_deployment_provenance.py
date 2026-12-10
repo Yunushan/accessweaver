@@ -21,6 +21,7 @@ from verify_release_provenance import BUNDLE_NAME as PROVENANCE_BUNDLE,REPOSITOR
 from verify_release_rebuild import snapshot
 
 VERSIONS=("0.1.0-alpha","0.1.1-alpha")
+DEFAULT_GO_VERSION="go1.27.3"
 WORKFLOW=REPOSITORY+"/.github/workflows/macos-deployment.yml"
 
 
@@ -45,13 +46,14 @@ def authenticate(path,bundle,commit,ref,gh):
     except subprocess.CalledProcessError as error:raise ValueError("Deployment cryptographic provenance verification failed") from error
 
 
-def validate_packages(root,commit,arch):
+def validate_packages(root,commit,arch,*,go_version=DEFAULT_GO_VERSION):
+    require(isinstance(go_version,str) and re.fullmatch(r"go1\.[0-9]+\.[0-9]+",go_version),"Expected an approved Go toolchain version")
     read=lambda name:json.loads((root/name).read_text(encoding="utf-8"))
     outputs=[];package_bindings={}
     for version in VERSIONS:
         package="accessweaver-"+version+"-darwin-"+arch+"-deployment-experimental.pkg"
         identity=read(version+"-BUILD-INFO.json");report=read(version+"-compiler-artifact.json")
-        require(set(identity)=={"version","commit","sourceState","builtAt","goVersion","platform","arch"} and all(identity.get(k)==v for k,v in {"version":version,"commit":commit,"sourceState":"clean","goVersion":"go1.27.3","platform":"darwin","arch":arch}.items()),"Deployment build identity differs")
+        require(set(identity)=={"version","commit","sourceState","builtAt","goVersion","platform","arch"} and all(identity.get(k)==v for k,v in {"version":version,"commit":commit,"sourceState":"clean","goVersion":go_version,"platform":"darwin","arch":arch}.items()),"Deployment build identity differs")
         stamp=datetime.datetime.strptime(identity["builtAt"],"%Y-%m-%dT%H:%M:%SZ");require(stamp.strftime("%Y-%m-%dT%H:%M:%SZ")==identity["builtAt"],"Deployment build timestamp differs")
         encoded=(root/(version+"-INSTALL-MANIFEST.json")).read_bytes();manifest=json.loads(encoded);scripts=read(version+"-SCRIPT-MANIFEST.json");binary=(root/package).read_bytes()
         inspected=inspect_deployment(binary,encoded,identity,scripts)
@@ -80,9 +82,9 @@ def validate_packages(root,commit,arch):
     return outputs,package_bindings,identity
 
 
-def validate_contents(root,commit,arch):
+def validate_contents(root,commit,arch,*,go_version=DEFAULT_GO_VERSION):
     read=lambda name:json.loads((root/name).read_text(encoding="utf-8"))
-    outputs,package_bindings,identity=validate_packages(root,commit,arch)
+    outputs,package_bindings,identity=validate_packages(root,commit,arch,go_version=go_version)
     launcher=inspect_launcher((root/archive_name(arch)).read_bytes(),identity)
     life=read("lifecycle-artifact.json")
     require(life.get("schemaVersion")==1 and life.get("sourceCommit")==commit and life.get("target")=="darwin/"+arch and life.get("stage")=="deactivation-and-owned-cleanup" and life.get("failureType") is None and life.get("failureSourceLine") is None,"Deployment lifecycle identity/completion differs")
@@ -131,10 +133,10 @@ def copy_subject(source,destination,limit):
     finally:os.close(fd)
 
 
-def stage(build_root,destination,commit,ref,arch,run_id=None):
+def stage(build_root,destination,commit,ref,arch,run_id=None,*,go_version=DEFAULT_GO_VERSION):
     validate_identity(commit,ref);mapping=subjects(arch);destination.mkdir(mode=0o700)
     for name,(version,original) in mapping.items():copy_subject(build_root/version/original if version else build_root/original,destination/name,64<<20 if name.endswith(".pkg") else 16<<20 if name.endswith(".zip") else 8<<20)
-    result=validate_contents(destination,commit,arch)
+    result=validate_contents(destination,commit,arch,go_version=go_version)
     if run_id is not None:require(result.get("lifecycleRunID")==run_id,"Native producer run differs from caller expectation")
     return {"producerValidation":result,"cryptographicAuthenticationPerformed":False,"sourceCommit":commit,"target":"darwin/"+arch}
 
@@ -151,23 +153,23 @@ def check_rejections(path,bundle,commit,ref,gh,command_builder=None):
     return {"rejected":rejected,"realBundleVerifiedBeforeAndAfter":True}
 
 
-def verify(directory,commit,ref,arch,gh="gh",rejections=False,run_id=None):
+def verify(directory,commit,ref,arch,gh="gh",rejections=False,run_id=None,*,go_version=DEFAULT_GO_VERSION):
     validate_identity(commit,ref);names=set(subjects(arch))
     with tempfile.TemporaryDirectory(prefix="accessweaver-deployment-verify-") as temporary:
         root=Path(temporary);present=snapshot(directory,root,len(names)+1)
         require(present==names|{PROVENANCE_BUNDLE},"Deployment input inventory differs")
         for name in present:require((root/name).stat().st_size<=(64<<20 if name.endswith(".pkg") else 16<<20 if name==PROVENANCE_BUNDLE or name.endswith(".zip") else 8<<20),"Deployment verification input exceeds budget")
         for name in sorted(names):authenticate(root/name,root/PROVENANCE_BUNDLE,commit,ref,gh)
-        result=validate_contents(root,commit,arch)
+        result=validate_contents(root,commit,arch,go_version=go_version)
         if run_id is not None:require(result.get("lifecycleRunID")==run_id,"Authenticated native run differs from caller expectation")
         negative=check_rejections(root/next(n for n in sorted(names) if n.endswith(".pkg")),root/PROVENANCE_BUNDLE,commit,ref,gh) if rejections else None
         return {"schemaVersion":1,"repository":REPOSITORY,"workflow":WORKFLOW,"sourceCommit":commit,"sourceRef":ref,"target":"darwin/"+arch,"subjectsVerified":len(names),"subjects":[{"file":name,"sha256":digest((root/name).read_bytes())} for name in sorted(names)],"authenticatedBeforeParsing":True,"hostedRunnerRequired":True,"deployment":result,"rejectionChecks":negative,"publisherSignatureVerified":False,"notarized":False,"localTargetExecution":False,"productionQualificationComplete":False}
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("directory",type=Path);parser.add_argument("--source-commit",required=True);parser.add_argument("--source-ref",required=True);parser.add_argument("--architecture",choices=("amd64","arm64"),required=True);parser.add_argument("--gh",default="gh");parser.add_argument("--check-rejections",action="store_true");parser.add_argument("--stage-build-root",type=Path);parser.add_argument("--run-id")
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("directory",type=Path);parser.add_argument("--source-commit",required=True);parser.add_argument("--source-ref",required=True);parser.add_argument("--architecture",choices=("amd64","arm64"),required=True);parser.add_argument("--gh",default="gh");parser.add_argument("--check-rejections",action="store_true");parser.add_argument("--stage-build-root",type=Path);parser.add_argument("--run-id");parser.add_argument("--go-version",default=DEFAULT_GO_VERSION,help="approved Go compiler, including the go prefix")
     args=parser.parse_args()
-    try:result=stage(args.stage_build_root,args.directory,args.source_commit,args.source_ref,args.architecture,args.run_id) if args.stage_build_root else verify(args.directory,args.source_commit,args.source_ref,args.architecture,args.gh,args.check_rejections,args.run_id)
+    try:result=stage(args.stage_build_root,args.directory,args.source_commit,args.source_ref,args.architecture,args.run_id,go_version=args.go_version) if args.stage_build_root else verify(args.directory,args.source_commit,args.source_ref,args.architecture,args.gh,args.check_rejections,args.run_id,go_version=args.go_version)
     except Exception as error:raise SystemExit("Deployment provenance refused: "+type(error).__name__)
     print(json.dumps(result,indent=2))
 

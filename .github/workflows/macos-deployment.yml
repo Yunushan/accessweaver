@@ -41,6 +41,9 @@ concurrency:
   group: macos-deployment-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  MACOS_GO_VERSION: '1.27.5'
+
 jobs:
   native:
     name: Versioned package lifecycle (${{ matrix.arch }})
@@ -64,7 +67,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.3'
+          go-version: ${{ env.MACOS_GO_VERSION }}
           architecture: ${{ matrix.arch == 'amd64' && 'x64' || 'arm64' }}
           cache: false
       - name: Package archive, graph, trust ordering and default CLI guards
@@ -94,7 +97,7 @@ jobs:
           PACKAGE_ARCH: '${{ matrix.arch }}'
         run: |
           mkdir -p "build/macos-deployment-provenance/$PACKAGE_ARCH"
-          python3 scripts/verify_macos_deployment_provenance.py "build/macos-deployment-provenance/$PACKAGE_ARCH/candidate" --stage-build-root "build/macos-deployment-checks/$PACKAGE_ARCH" --source-commit "$GITHUB_SHA" --source-ref "$GITHUB_REF" --architecture "$PACKAGE_ARCH" --run-id "$GITHUB_RUN_ID"
+          python3 scripts/verify_macos_deployment_provenance.py "build/macos-deployment-provenance/$PACKAGE_ARCH/candidate" --stage-build-root "build/macos-deployment-checks/$PACKAGE_ARCH" --source-commit "$GITHUB_SHA" --source-ref "$GITHUB_REF" --architecture "$PACKAGE_ARCH" --run-id "$GITHUB_RUN_ID" --go-version "go$MACOS_GO_VERSION"
       - name: Attest both actual packages, inventories and native lifecycle
         id: provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -109,7 +112,7 @@ jobs:
         run: |
           root="build/macos-deployment-provenance/$PACKAGE_ARCH"
           cp "$ATTESTATION_BUNDLE" "$root/candidate/BUILD-PROVENANCE.sigstore.json"
-          python3 scripts/verify_macos_deployment_provenance.py "$root/candidate" --source-commit "$GITHUB_SHA" --source-ref "$GITHUB_REF" --architecture "$PACKAGE_ARCH" --run-id "$GITHUB_RUN_ID" --check-rejections > "$root/verified.json"
+          python3 scripts/verify_macos_deployment_provenance.py "$root/candidate" --source-commit "$GITHUB_SHA" --source-ref "$GITHUB_REF" --architecture "$PACKAGE_ARCH" --run-id "$GITHUB_RUN_ID" --go-version "go$MACOS_GO_VERSION" --check-rejections > "$root/verified.json"
       - name: Retain authenticated deployment subjects and verification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

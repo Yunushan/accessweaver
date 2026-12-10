@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from verify_macos_desktop_provenance import subjects,verification_command,verify,check_rejections,WORKFLOW,PROVENANCE_BUNDLE
+from verify_macos_desktop_provenance import subjects,verification_command,verify,check_rejections,validate_lifecycle_attempt,WORKFLOW,PROVENANCE_BUNDLE
 
 COMMIT="a"*40
 REF="refs/heads/main"
@@ -21,9 +21,9 @@ class DesktopProvenanceContracts(unittest.TestCase):
     def test_every_subject_authenticates_before_parsing_in_a_private_snapshot(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);self.fixture(root);authenticated=[]
-            def auth(path,bundle,commit,ref,gh):
+            def auth(path,bundle,commit,ref,gh,**invocation):
                 self.assertNotEqual(path.parent,root);self.assertEqual(bundle.parent,path.parent);authenticated.append(path.name)
-            def parse(private,*args):
+            def parse(private,*args,**kwargs):
                 self.assertEqual(set(authenticated),set(subjects("amd64")))
                 name=next(n for n in subjects("amd64") if n.endswith(".pkg"));(root/name).write_bytes(b"changed outside snapshot")
                 self.assertEqual((private/name).read_bytes(),b"not parsed before authentication")
@@ -58,6 +58,38 @@ class DesktopProvenanceContracts(unittest.TestCase):
             with patch("verify_macos_desktop_provenance.authenticate") as auth,patch("verify_macos_desktop_provenance.validate_contents",return_value={"lifecycleRunID":"7"}):
                 with self.assertRaisesRegex(ValueError,"native run"):verify(root,COMMIT,REF,"amd64","trusted-gh",run_id="8")
                 self.assertEqual(auth.call_count,61)
+
+    def test_approved_attempt_must_match_every_verified_certificate_before_parsing(self):
+        prefix="https://github.com/Yunushan/accessweaver/actions/runs/7/attempts/"
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);self.fixture(root)
+            for final_uri in (prefix+"2", prefix+"1", prefix.replace("/7/", "/8/")+"2", "null"):
+                with self.subTest(final_uri=final_uri):
+                    calls=[]
+                    def invoke(command,**kwargs):
+                        calls.append(command)
+                        self.assertEqual(command.count("--format"), 1)
+                        self.assertEqual(command[-4:], ["--format", "json", "--jq", ".[] | .verificationResult.signature.certificate.runInvocationURI"])
+                        uri=final_uri if len(calls)==61 else prefix+"2"
+                        return subprocess.CompletedProcess(command,0,stdout=uri+"\n")
+                    with patch("verify_macos_desktop_provenance.subprocess.run", side_effect=invoke), patch("verify_macos_desktop_provenance.validate_contents", return_value={"lifecycleRunID":"7"}) as contents:
+                        if final_uri == prefix+"2":
+                            result=verify(root,COMMIT,REF,"amd64","trusted-gh",run_id="7",run_attempt="2",go_version="go1.27.5")
+                            self.assertEqual(result["attestationRunAttempt"],"2")
+                            self.assertEqual(contents.call_args.kwargs,{"run_attempt":"2","go_version":"go1.27.5"})
+                        else:
+                            with self.assertRaisesRegex(ValueError,"approved GitHub Actions run or attempt"):
+                                verify(root,COMMIT,REF,"amd64","trusted-gh",run_id="7",run_attempt="2",go_version="go1.27.5")
+                            contents.assert_not_called()
+                        self.assertEqual(len(calls),61)
+
+    def test_attempt_pin_checks_every_lifecycle_report(self):
+        reports=[{"runAttempt":"2"} for _ in range(3)]
+        validate_lifecycle_attempt("2",*reports)
+        for i in range(len(reports)):
+            for bad in ({}, {"runAttempt":"1"}, {"runAttempt":2}):
+                with self.subTest(report=i,bad=bad), self.assertRaisesRegex(ValueError,"lifecycle reports"):
+                    validate_lifecycle_attempt("2",*reports[:i],bad,*reports[i+1:])
     def test_real_rejection_protocol_brackets_all_five_changed_choices(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);path=root/"p.pkg";path.write_bytes(b"candidate");calls=[]

@@ -19,9 +19,23 @@ PRESET_COMMIT="766422ed8ca9cb5360e8d9d540e80722a0508efc"
 PRESETS={"internal/workflow/presets/zapret.txt","internal/workflow/presets/zapret2.txt","internal/workflow/presets/goodbyedpi.txt","internal/workflow/presets/LICENSE.SplitWire-Turkey"}
 LICENSE_NAMES=("LICENSE","LICENSE.txt","LICENSE.md","COPYING","COPYRIGHT","NOTICE","NOTICE.txt")
 # Declarations are supported by copied notice evidence, not inferred text matching.
-DECLARED={"github.com/Yunushan/accessweaver":"0BSD","accessweaver.test/wgpeer":"0BSD","github.com/ebitengine/purego":"Apache-2.0",
+DECLARED={"github.com/Yunushan/accessweaver":"0BSD","accessweaver.test/wgpeer":"0BSD",
           "github.com/google/btree":"Apache-2.0","gvisor.dev/gvisor":"Apache-2.0",
           "golang.zx2c4.com/wireguard":"MIT","golang.zx2c4.com/wintun":"MIT"}
+PUREGO = "github.com/ebitengine/purego"
+# Reviewed Go-derived sources from purego v0.11.2, including assembly with
+# Go-derived ABI headers. Only files selected for the target count.
+PUREGO_BSD_SOURCES = {
+    PUREGO: {"wincallback.go", "sys_amd64.s", "sys_unix_arm64.s", "sys_unix_loong64.s"},
+    PUREGO + "/internal/fakecgo": {
+        "callbacks.go", "freebsd.go", "iscgo.go", "linux.go", "netbsd.go", "setenv.go",
+        "go_darwin.go", "go_freebsd.go", "go_linux.go", "go_netbsd.go",
+        "asm_386.s", "asm_amd64.s", "asm_arm.s", "asm_arm64.s", "asm_loong64.s",
+        "asm_ppc64le.s", "asm_riscv64.s", "asm_s390x.s",
+        "trampolines_amd64.s", "trampolines_arm64.s", "trampolines_loong64.s",
+        "trampolines_ppc64le.s", "trampolines_riscv64.s",
+    },
+}
 
 
 def require(condition,message):
@@ -98,6 +112,19 @@ def component(ref,name,kind="library",version=None):
     return result
 
 
+def module_licenses(module, packages, records, go_notice):
+    path = module["Path"]
+    if path == PUREGO and module.get("Version") == "v0.11.2":
+        for package in packages:
+            reviewed = PUREGO_BSD_SOURCES.get(package["ImportPath"])
+            if reviewed and (reviewed.intersection(package.get("GoFiles", []))
+                             or reviewed.intersection(package.get("SFiles", []))):
+                return [{"expression": "Apache-2.0 AND BSD-3-Clause"}], [*records, go_notice]
+        return [{"license": {"id": "Apache-2.0"}}], records
+    declared = DECLARED.get(path, "BSD-3-Clause" if path.startswith("golang.org/x/") else None)
+    return ([{"license": {"id": declared}}] if declared else []), records
+
+
 def generate(binary,module_root,main,identity,notices,go="go"):
     binary=binary.resolve();module_root=module_root.resolve();notices=notices.resolve()
     data=read_file(binary)
@@ -148,9 +175,9 @@ def generate(binary,module_root,main,identity,notices,go="go"):
     for path,module in sorted(modules.items()):
         c=root if path==root_path else component(refs[path],path,version=module["Version"])
         records=module_notices(module,dirs[path],notices,repo)
+        licenses, records = module_licenses(module, packages, records, std_notice)
         license_records[path]=records
-        declared=DECLARED.get(path,"BSD-3-Clause" if path.startswith("golang.org/x/") else None)
-        if declared:c["licenses"]=[{"license":{"id":declared}}]
+        if licenses:c["licenses"]=licenses
         c.setdefault("properties",[]).extend(properties({"license-evidence":json.dumps(records,sort_keys=True,separators=(",",":"))}))
         if path!=root_path:
             dep=deps[path]
