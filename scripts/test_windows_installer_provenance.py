@@ -25,6 +25,10 @@ class WindowsInstallerProvenanceTests(unittest.TestCase):
     def test_complete_build_identity_and_real_calendar_timestamp_are_required(self):
         identity={"version":"0.1.0-alpha","commit":COMMIT,"sourceState":"clean","builtAt":"2026-11-03T00:00:00Z","goVersion":"go1.27.3","platform":"windows","arch":"amd64"}
         validate_build(identity,COMMIT,"amd64","0.1.0-alpha")
+        patched=dict(identity,goVersion="go1.27.5")
+        validate_build(patched,COMMIT,"amd64","0.1.0-alpha",go_version="go1.27.5")
+        with self.assertRaisesRegex(ValueError,"build identity differs"):
+            validate_build(patched,COMMIT,"amd64","0.1.0-alpha",go_version="go1.27.4")
         for key,value in (("builtAt","unknown"),("builtAt","2026-02-30T00:00:00Z"),("sourceState","modified"),("arch","arm64")):
             with self.subTest(key=key,value=value),self.assertRaises(ValueError):validate_build(dict(identity,**{key:value}),COMMIT,"amd64","0.1.0-alpha")
         del identity["builtAt"]
@@ -35,10 +39,11 @@ class WindowsInstallerProvenanceTests(unittest.TestCase):
             def authenticate(path,bundle,commit,ref,gh):
                 self.assertNotEqual(path.parent,root);self.assertEqual(bundle.parent,path.parent)
                 self.assertEqual((commit,ref,gh),(COMMIT,REF,'trusted-gh'));seen.append(path.name)
-            def contents(private,*args):
+            def contents(private,*args,go_version):
+                self.assertEqual(go_version,"go1.27.5")
                 self.assertEqual(set(seen),names);(root/'amd64.json').write_bytes(b'changed original input')
                 self.assertNotEqual((private/'amd64.json').read_bytes(),(root/'amd64.json').read_bytes());return {'mocked':True}
-            with patch('verify_windows_installer_provenance.authenticate',side_effect=authenticate),patch('verify_windows_installer_provenance.validate_contents',side_effect=contents):result=verify(root,COMMIT,REF,'amd64',gh='trusted-gh')
+            with patch('verify_windows_installer_provenance.authenticate',side_effect=authenticate),patch('verify_windows_installer_provenance.validate_contents',side_effect=contents):result=verify(root,COMMIT,REF,'amd64',gh='trusted-gh',go_version="go1.27.5")
             self.assertEqual(result['subjectsVerified'],5);self.assertFalse(result['publisherSignatureVerified']);self.assertFalse(result['targetExecutionPerformedByVerifier'])
     def test_any_signature_failure_blocks_parsing_without_fallback(self):
         for at in (1,5):

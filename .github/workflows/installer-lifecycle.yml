@@ -38,6 +38,9 @@ concurrency:
   group: installer-lifecycle-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  WINDOWS_INSTALLER_GO_VERSION: '1.27.5'
+
 jobs:
   lifecycle:
     name: Native installer lifecycle (${{ matrix.arch }})
@@ -61,7 +64,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.3'
+          go-version: ${{ env.WINDOWS_INSTALLER_GO_VERSION }}
           architecture: ${{ matrix.arch == 'amd64' && 'x64' || 'arm64' }}
           cache: false
       - name: Pure provenance contracts
@@ -119,7 +122,7 @@ jobs:
           CANDIDATE_DIRECTORY: build/installer-lifecycle-provenance/${{ matrix.arch }}/candidate
           TARGET_ARCH: '${{ matrix.arch }}'
         run: |
-          python scripts/verify_windows_installer_provenance.py "$env:CANDIDATE_DIRECTORY" --stage-build-root build --source-commit "$env:GITHUB_SHA" --source-ref "$env:GITHUB_REF" --architecture "$env:TARGET_ARCH"
+          python scripts/verify_windows_installer_provenance.py "$env:CANDIDATE_DIRECTORY" --stage-build-root build --source-commit "$env:GITHUB_SHA" --source-ref "$env:GITHUB_REF" --architecture "$env:TARGET_ARCH" --go-version "go$env:WINDOWS_INSTALLER_GO_VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Native installer staging/acceptance failed' }
       - name: Attest installer, SBOM and actual native acceptance subjects
         id: provenance
@@ -139,7 +142,7 @@ jobs:
           [void](New-Item -ItemType Directory -Path "$env:PROVENANCE_DIRECTORY")
           $bundle=Join-Path $env:CANDIDATE_DIRECTORY 'BUILD-PROVENANCE.sigstore.json'
           Copy-Item -LiteralPath "$env:ATTESTATION_BUNDLE" -Destination $bundle
-          $verification=& python scripts/verify_windows_installer_provenance.py "$env:CANDIDATE_DIRECTORY" --source-commit "$env:GITHUB_SHA" --source-ref "$env:GITHUB_REF" --architecture "$env:TARGET_ARCH" --check-rejections
+          $verification=& python scripts/verify_windows_installer_provenance.py "$env:CANDIDATE_DIRECTORY" --source-commit "$env:GITHUB_SHA" --source-ref "$env:GITHUB_REF" --architecture "$env:TARGET_ARCH" --go-version "go$env:WINDOWS_INSTALLER_GO_VERSION" --check-rejections
           if ($LASTEXITCODE -ne 0) { throw 'Native installer cryptographic verification failed' }
           [IO.File]::WriteAllText((Join-Path $env:PROVENANCE_DIRECTORY 'verified.json'),(($verification -join [Environment]::NewLine)+[Environment]::NewLine),[Text.UTF8Encoding]::new($false))
           Copy-Item -LiteralPath $bundle -Destination (Join-Path $env:PROVENANCE_DIRECTORY 'BUILD-PROVENANCE.sigstore.json')

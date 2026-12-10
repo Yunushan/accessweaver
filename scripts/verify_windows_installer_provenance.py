@@ -19,6 +19,7 @@ from verify_release_rebuild import snapshot
 
 WORKFLOW=REPOSITORY+"/.github/workflows/installer-lifecycle.yml"
 DEFAULT_VERSIONS=("0.1.0-alpha","0.1.1-alpha")
+DEFAULT_GO_VERSION="go1.27.3"
 RELEASE=re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 SHA=re.compile(r"[a-f0-9]{64}")
 PHASES=["baseline","after-install","after-upgrade","after-reinstall","after-active-setup-uninstall","after-lifecycle-locks","after-refused-downgrade","after-version-policy","after-registry-read-boundaries","after-registry-view-policy","after-registry-access-policy","after-restoration-launch-failures","after-restoration-ownership-contracts","before-uninstall","after-uninstall"]
@@ -54,9 +55,10 @@ def load(root,name):
     data=(root/name).read_bytes();require(len(data)<=4<<20,"Installer metadata exceeds budget")
     return json.loads(data.decode("utf-8-sig"))
 
-def validate_build(identity,commit,arch,version):
+def validate_build(identity,commit,arch,version,*,go_version=DEFAULT_GO_VERSION):
+    require(isinstance(go_version,str) and re.fullmatch(r"go1\.[0-9]+\.[0-9]+",go_version),"Expected an approved Go toolchain version")
     require(set(identity)=={"version","commit","sourceState","builtAt","goVersion","platform","arch"},"Incomplete native payload build fields")
-    require(all(identity.get(k)==v for k,v in {"version":version,"commit":commit,"sourceState":"clean","goVersion":"go1.27.3","platform":"windows","arch":arch}.items()),"Native payload build identity differs")
+    require(all(identity.get(k)==v for k,v in {"version":version,"commit":commit,"sourceState":"clean","goVersion":go_version,"platform":"windows","arch":arch}.items()),"Native payload build identity differs")
     require(isinstance(identity["builtAt"],str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",identity["builtAt"]) is not None,"Invalid canonical build timestamp")
     datetime.datetime.strptime(identity["builtAt"],"%Y-%m-%dT%H:%M:%SZ")
 
@@ -106,7 +108,7 @@ def validate_native_attempt(value):
     require(value.get("invocationReturned") is True and value.get("operationAccepted") is True and type(value.get("exitCode")) is int and value["exitCode"]==0 and value.get("outputComplete") is True and value.get("failureCategory")=="none","Final native attempt did not complete successfully")
     return {"finalNativeAttemptVerified":True}
 
-def validate_contents(root,commit,ref,arch,versions):
+def validate_contents(root,commit,ref,arch,versions,*,go_version=DEFAULT_GO_VERSION):
     report=load(root,arch+".json")
     require(type(report.get("schemaVersion")) is int and report.get("schemaVersion")==11 and report.get("sourceCommit")==commit and report.get("sourceRef")==ref and report.get("target")=="windows/"+arch,"Native lifecycle source/target differs")
     require(report.get("compilerVersion")=="6.7.1" and report.get("stage")=="cleanup" and report.get("failureType") is None and report.get("failureSourceLine") is None and report.get("assertionFailure") is None,"Native lifecycle did not finish cleanly")
@@ -135,7 +137,7 @@ def validate_contents(root,commit,ref,arch,versions):
         offset=struct.unpack_from("<I",binary,0x3c)[0]
         require(64<=offset<=len(binary)-6 and binary[offset:offset+4]==b"PE\0\0" and struct.unpack_from("<H",binary,offset+4)[0]==0x14c,"Expected the qualified x86 Inno bootstrap")
         identity=build["payloadBuild"]
-        validate_build(identity,commit,arch,version)
+        validate_build(identity,commit,arch,version,go_version=go_version)
         require(SHA.fullmatch(build["payloadSha256"]) is not None and SHA.fullmatch(build["compilerSHA256"]) is not None,"Native payload/compiler subject is missing")
         bom=load(root,name+".cdx.json");validate(bom,binary,identity)
         require(bom["metadata"].get("timestamp")==identity["builtAt"],"Installer SBOM build timestamp differs")
@@ -145,7 +147,7 @@ def validate_contents(root,commit,ref,arch,versions):
         candidates.append({"file":name,"sha256":digest(binary),"bytes":len(binary),"payloadSHA256":build["payloadSha256"],"payloadTarget":"windows/"+arch,"bootstrapPEMachine":"0x014c","sbomSHA256":digest((root/(name+".cdx.json")).read_bytes())})
     return {"candidates":candidates,**state_counts,**origin_counts,**event_counts,**attempt_counts,"nativeLifecycleOperationsVerified":len(expected),"nativeRunID":str(report["runID"]),"nativeDependencyClosureComplete":False}
 
-def stage(build_root,destination,commit,ref,arch,versions):
+def stage(build_root,destination,commit,ref,arch,versions,*,go_version=DEFAULT_GO_VERSION):
     validate_identity(commit,ref);names=subject_names(arch,versions)
     require(not destination.exists() and not destination.is_symlink(),"Staging destination must be new")
     destination.mkdir(parents=True,mode=0o700)
@@ -163,7 +165,7 @@ def stage(build_root,destination,commit,ref,arch,versions):
         finally:os.close(descriptor)
         with (destination/name).open("xb") as stream:stream.write(data)
     # Producer validation precedes signing; it is not cryptographic authentication.
-    return validate_contents(destination,commit,ref,arch,versions)
+    return validate_contents(destination,commit,ref,arch,versions,go_version=go_version)
 
 def check_rejections(path,bundle,commit,ref,gh):
     base=verification_command(path,bundle,commit,ref,gh)
@@ -178,7 +180,7 @@ def check_rejections(path,bundle,commit,ref,gh):
         command=list(base);command[3]=str(changed.resolve());run(command,False);rejected.append("changed-subject-digest")
     run(base,True);return {"rejected":rejected,"realBundleVerifiedBeforeAndAfter":True}
 
-def verify(directory,commit,ref,arch,versions=DEFAULT_VERSIONS,gh="gh",rejections=False):
+def verify(directory,commit,ref,arch,versions=DEFAULT_VERSIONS,gh="gh",rejections=False,*,go_version=DEFAULT_GO_VERSION):
     validate_identity(commit,ref);names=subject_names(arch,versions)
     with tempfile.TemporaryDirectory(prefix="accessweaver-installer-auth-") as temporary:
         root=Path(temporary);require(snapshot(Path(directory),root,6)==names|{BUNDLE_NAME},"Expected five native subjects and one provenance bundle")
@@ -186,7 +188,7 @@ def verify(directory,commit,ref,arch,versions=DEFAULT_VERSIONS,gh="gh",rejection
             maximum=(64<<20) if name.endswith(".exe") else (16<<20) if name==BUNDLE_NAME else (4<<20)
             require((root/name).stat().st_size<=maximum,"Native subject exceeds its type limit")
         for name in sorted(names):authenticate(root/name,root/BUNDLE_NAME,commit,ref,gh)
-        contents=validate_contents(root,commit,ref,arch,versions)
+        contents=validate_contents(root,commit,ref,arch,versions,go_version=go_version)
         result={"schemaVersion":1,"repository":REPOSITORY,"workflow":WORKFLOW,"sourceCommit":commit,"sourceRef":ref,"target":"windows/"+arch,"approvedVersions":list(versions),"subjectsVerified":5,"hostedRunnerRequired":True,"authenticatedBeforeParsing":True,"subjects":[{"file":name,"sha256":digest((root/name).read_bytes())} for name in sorted(names)],"nativeAcceptance":contents,"publisherSignatureVerified":False,"targetExecutionPerformedByVerifier":False,"productionQualificationComplete":False}
         if rejections:result["rejectionChecks"]=check_rejections(root/(arch+".json"),root/BUNDLE_NAME,commit,ref,gh)
         return result
@@ -194,13 +196,13 @@ def verify(directory,commit,ref,arch,versions=DEFAULT_VERSIONS,gh="gh",rejection
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("directory",type=Path)
     parser.add_argument("--source-commit",required=True);parser.add_argument("--source-ref",required=True);parser.add_argument("--architecture",required=True)
-    parser.add_argument("--versions",nargs=2,default=DEFAULT_VERSIONS);parser.add_argument("--gh",default="gh");parser.add_argument("--check-rejections",action="store_true");parser.add_argument("--stage-build-root",type=Path)
+    parser.add_argument("--versions",nargs=2,default=DEFAULT_VERSIONS);parser.add_argument("--go-version",default=DEFAULT_GO_VERSION,help="approved Go compiler, including the go prefix");parser.add_argument("--gh",default="gh");parser.add_argument("--check-rejections",action="store_true");parser.add_argument("--stage-build-root",type=Path)
     args=parser.parse_args()
     try:
         if args.stage_build_root is not None:
-            result=stage(args.stage_build_root,args.directory,args.source_commit,args.source_ref,args.architecture,args.versions)
+            result=stage(args.stage_build_root,args.directory,args.source_commit,args.source_ref,args.architecture,args.versions,go_version=args.go_version)
             print(json.dumps({"producerContentsValidatedBeforeSigning":True,"cryptographicProvenanceAuthenticated":False,"publisherSignatureVerified":False,"productionQualificationComplete":False,"nativeAcceptance":result}));return 0
-        print(json.dumps(verify(args.directory,args.source_commit,args.source_ref,args.architecture,args.versions,args.gh,args.check_rejections)));return 0
+        print(json.dumps(verify(args.directory,args.source_commit,args.source_ref,args.architecture,args.versions,args.gh,args.check_rejections,go_version=args.go_version)));return 0
     except (ValueError,OSError,KeyError,TypeError,RecursionError,subprocess.SubprocessError,struct.error) as error:
         print("Windows installer provenance verification failed ("+type(error).__name__+")",file=sys.stderr);return 1
 
