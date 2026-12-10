@@ -7,17 +7,20 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from macos_desktop import DESKTOP_ID,ROOT,ROLE,NOTICE_ROOT,record_name,package_id,plist,validate_record,verify_bundle,inspect_component,package_sbom
+from macos_desktop import CODE_RESOURCES,CODE_SIGNATURE_DIRECTORY,DESKTOP_ID,ROOT,ROLE,NOTICE_ROOT,record_name,package_id,plist,validate_record,verify_bundle,inspect_component,package_sbom,stage_application_payload
 from macos_installer import digest
 from macos_launcher import BINARY
 import test_macos_launcher as launcher_fixture
 from test_macos_deployment import image,archive,flat_package
 
 class DesktopComponentContracts(unittest.TestCase):
-    def fixture(self,role="application",arch="amd64"):
+    def fixture(self,role="application",arch="amd64",*,resource_seal=False):
         identity,launcher=launcher_fixture.LauncherArchiveContracts().fixture(arch)
         values={"Contents/Info.plist":plistlib.dumps(plist(identity)),"Contents/MacOS/"+BINARY:launcher[BINARY],"Contents/Resources/BUILD-INFO.json":launcher["BUILD-INFO.json"],"Contents/Resources/licenses/notice.txt":launcher["licenses/notice.txt"]}
         dirs=["Contents","Contents/MacOS","Contents/Resources","Contents/Resources/licenses"]
+        if resource_seal:
+            dirs.append(CODE_SIGNATURE_DIRECTORY)
+            values[CODE_RESOURCES]=plistlib.dumps({"files2":{}})
         manifest={"schemaVersion":1,"bundleIdentifier":DESKTOP_ID,"directories":[{"path":n,"mode":"0755"} for n in dirs],"files":[{"path":n,"mode":"0755" if n.endswith("/"+BINARY) else "0644","bytes":len(v),"sha256":digest(v)} for n,v in values.items()]}
         r={"schemaVersion":1,"role":ROLE,"build":identity,"manifest":manifest,"compiledSBOM":launcher["SBOM.cdx.json"].decode(),"noticeRoot":NOTICE_ROOT};encoded=json.dumps(r,sort_keys=True).encode()
         payload={".":{"mode":stat.S_IFDIR|0o755}}
@@ -34,10 +37,12 @@ class DesktopComponentContracts(unittest.TestCase):
         if role=="application":ET.SubElement(strict,"bundle",id=DESKTOP_ID)
         phases=ET.SubElement(info,"scripts");ET.SubElement(phases,"preinstall",file="./preinstall");ET.SubElement(phases,"postinstall",file="./postinstall")
         return identity,encoded,payload,scripts,records,info,values
+    def package(self,f):
+        _,_,payload,scripts,_,info,_=f
+        return flat_package({"Bom":b"fixture-bom","PackageInfo":ET.tostring(info),"Payload":archive(payload),"Scripts":archive(scripts)})
     def inspect(self,f,role):
-        identity,encoded,payload,scripts,records,info,_=f
-        package=flat_package({"Bom":b"fixture-bom","PackageInfo":ET.tostring(info),"Payload":archive(payload),"Scripts":archive(scripts)})
-        return inspect_component(package,encoded,identity,role,records,{"uid":501,"gid":20})
+        identity,encoded,_,_,records,_,_=f
+        return inspect_component(self.package(f),encoded,identity,role,records,{"uid":501,"gid":20})
     def test_both_native_roles_bind_distinct_fixed_destinations_and_receipts(self):
         for role in ("metadata","application"):
             for arch in ("amd64","arm64"):
@@ -96,6 +101,45 @@ class DesktopComponentContracts(unittest.TestCase):
             self.assertEqual(json.dumps(graph,sort_keys=True),original_graph)
             helper_root=next(c for c in result["components"] if c["bom-ref"]=="helper:application")
             self.assertEqual(next(p["value"] for p in helper_root["properties"] if p["name"]=="accessweaver:inventory-scope"),"compiled helper graph")
+    @unittest.skipUnless(os.name=="posix","Physical modes/alias checks require POSIX")
+    def test_standard_code_resources_is_bound_in_bundle_and_package(self):
+        fixture=self.fixture(resource_seal=True)
+        identity,encoded,payload,_,_,_,values=fixture
+        self.inspect(fixture,"application")
+        r=json.loads(encoded)
+        r["manifest"]["files"][-1]["path"]=CODE_SIGNATURE_DIRECTORY+"/Other"
+        with self.assertRaisesRegex(ValueError,"code-signature resource layout"):
+            validate_record(json.dumps(r).encode(),identity)
+        with tempfile.TemporaryDirectory() as tmp:
+            app=Path(tmp)/"AccessWeaver.app"
+            for name,value in values.items():
+                path=app/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(value);path.chmod(0o755 if name.endswith("/"+BINARY) else 0o644)
+            for path in [app]+[p for p in app.rglob("*") if p.is_dir()]:path.chmod(0o755)
+            verify_bundle(app,encoded,identity)
+            (app/CODE_RESOURCES).write_bytes(b"changed seal")
+            with self.assertRaisesRegex(ValueError,"protected registration"):
+                verify_bundle(app,encoded,identity)
+        payload["AccessWeaver.app/"+CODE_RESOURCES]["data"]=b"changed seal"
+        with self.assertRaisesRegex(ValueError,"payload file differs"):
+            self.inspect(fixture,"application")
+
+    @unittest.skipUnless(os.name=="posix","Physical modes/alias checks require POSIX")
+    def test_product_staging_reuses_the_sealed_application_bytes(self):
+        fixture=self.fixture(resource_seal=True)
+        identity,encoded,payload,_,records,_,values=fixture
+        owner={"uid":501,"gid":20}
+        with tempfile.TemporaryDirectory() as tmp:
+            staged=Path(tmp)/"payload"
+            stage_application_payload(staged,self.package(fixture),encoded,identity,records,owner)
+            app=staged/"AccessWeaver.app"
+            verify_bundle(app,encoded,identity)
+            self.assertEqual((app/CODE_RESOURCES).read_bytes(),values[CODE_RESOURCES])
+            payload["AccessWeaver.app/"+CODE_RESOURCES]["data"]=b"changed seal"
+            refused=Path(tmp)/"refused"
+            with self.assertRaisesRegex(ValueError,"payload file differs"):
+                stage_application_payload(refused,self.package(fixture),encoded,identity,records,owner)
+            self.assertFalse(refused.exists())
+
     @unittest.skipUnless(os.name=="posix","Physical modes/alias checks require POSIX")
     def test_real_bundle_does_not_hide_binary_bound_metadata_or_aliases(self):
         identity,encoded,_,_,_,_,values=self.fixture()

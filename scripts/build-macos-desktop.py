@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import zipfile
 
-from macos_desktop import DESKTOP_ID,ROOT,NOTICE_ROOT,ROLE,MAX_RECORD,inventory,plist,record_name,package_id,component_name,validate_record,verify_bundle,inspect_component,package_sbom
+from macos_desktop import DESKTOP_ID,ROOT,NOTICE_ROOT,ROLE,MAX_RECORD,inventory,plist,record_name,package_id,component_name,validate_record,verify_bundle,inspect_component,package_sbom,stage_application_payload
 from macos_launcher import BINARY,archive_name,inspect_launcher
 from macos_installer import BUNDLE_NAME,digest,require,version_parts
 from sbom import generate,validate
@@ -44,22 +44,35 @@ def build(version,arch,go="go",*,product_application=False):
     environment=dict(os.environ,GOTOOLCHAIN="local",GOFLAGS="",GOOS="darwin",GOARCH=arch,CGO_ENABLED="0")
     try:
         payload=stage/"application-payload";app=payload/BUNDLE_NAME
-        for path in (app,app/"Contents",app/"Contents/MacOS",app/"Contents/Resources",app/"Contents/Resources/licenses"):
-            path.mkdir(parents=True,exist_ok=True);path.chmod(0o755)
-        with zipfile.ZipFile(io.BytesIO(archive.read_bytes())) as source:
-            binary=source.read(BINARY);graph=source.read("SBOM.cdx.json")
-            require(digest(binary)==inspected["binarySHA256"],"Actual desktop launcher differs")
-            (app/("Contents/MacOS/"+BINARY)).write_bytes(binary);(app/("Contents/MacOS/"+BINARY)).chmod(0o755)
-            for name in source.namelist():
-                if name.startswith("licenses/"):
-                    path=app/"Contents/Resources"/name;path.write_bytes(source.read(name));path.chmod(0o644)
-        encode(app/"Contents/Resources/BUILD-INFO.json",identity)
-        with (app/"Contents/Info.plist").open("wb") as stream:plistlib.dump(plist(identity),stream,sort_keys=True)
-        for path in (app/"Contents/Info.plist",app/"Contents/Resources/BUILD-INFO.json"):path.chmod(0o644)
-        receipt={"schemaVersion":1,"role":ROLE,"build":identity,"manifest":inventory(app),"compiledSBOM":graph.decode("utf-8"),"noticeRoot":NOTICE_ROOT}
-        encoded=(json.dumps(receipt,sort_keys=True,indent=2)+"\n").encode("utf-8");require(len(encoded)<=MAX_RECORD,"Desktop registration exceeds embedded metadata budget")
-        validate_record(encoded,identity);verify_bundle(app,encoded,identity)
-        if product_application:require((base/"desktop"/version/"DESKTOP-RECORD.json").read_bytes()==encoded,"Product and standalone public records differ")
+        if product_application:
+            public=base/"desktop"/version
+            encoded=(public/"DESKTOP-RECORD.json").read_bytes()
+            source_report=json.loads((public/"compiler-artifact.json").read_bytes())
+            require(source_report["build"]==identity and source_report["recordSHA256"]==digest(encoded),"Standalone desktop registration differs")
+            component=next(report for report in source_report["components"] if report["component"]=="application")
+            package=(public/component_name(version,arch,"application")).read_bytes()
+            require(component["sha256"]==digest(package),"Standalone desktop component digest differs")
+            script_manifest=json.loads((public/"application-SCRIPT-MANIFEST.json").read_bytes())
+            stage_application_payload(payload,package,encoded,identity,script_manifest,component["scriptArchiveOwner"])
+        else:
+            for path in (app,app/"Contents",app/"Contents/MacOS",app/"Contents/Resources",app/"Contents/Resources/licenses"):
+                path.mkdir(parents=True,exist_ok=True);path.chmod(0o755)
+            with zipfile.ZipFile(io.BytesIO(archive.read_bytes())) as source:
+                binary=source.read(BINARY);graph=source.read("SBOM.cdx.json")
+                require(digest(binary)==inspected["binarySHA256"],"Actual desktop launcher differs")
+                (app/("Contents/MacOS/"+BINARY)).write_bytes(binary);(app/("Contents/MacOS/"+BINARY)).chmod(0o755)
+                for name in source.namelist():
+                    if name.startswith("licenses/"):
+                        path=app/"Contents/Resources"/name;path.write_bytes(source.read(name));path.chmod(0o644)
+            encode(app/"Contents/Resources/BUILD-INFO.json",identity)
+            with (app/"Contents/Info.plist").open("wb") as stream:plistlib.dump(plist(identity),stream,sort_keys=True)
+            for path in (app/"Contents/Info.plist",app/"Contents/Resources/BUILD-INFO.json"):path.chmod(0o644)
+            receipt={"schemaVersion":1,"role":ROLE,"build":identity,"manifest":inventory(app),"compiledSBOM":graph.decode("utf-8"),"noticeRoot":NOTICE_ROOT}
+            encoded=(json.dumps(receipt,sort_keys=True,indent=2)+"\n").encode("utf-8");require(len(encoded)<=MAX_RECORD,"Desktop registration exceeds embedded metadata budget")
+        receipt=verify_bundle(app,encoded,identity)
+        graph=receipt["compiledSBOM"].encode("utf-8")
+        binary=(app/"Contents/MacOS"/BINARY).read_bytes()
+        require(digest(binary)==inspected["binarySHA256"],"Staged desktop launcher differs")
         name=record_name(encoded);(output/name).write_bytes(encoded);(output/"DESKTOP-RECORD.json").write_bytes(encoded);encode(output/"BUILD-INFO.json",identity)
         metadata_payload=stage/"metadata-payload";metadata_payload.mkdir();metadata_payload.chmod(0o755)
         (metadata_payload/name).write_bytes(encoded);(metadata_payload/name).chmod(0o644)

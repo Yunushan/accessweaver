@@ -15,6 +15,8 @@ from sbom import component,properties,prop_map,validate
 DESKTOP_ID=BUNDLE_ID+".desktop"
 ROOT="/Library/Application Support/AccessWeaver Desktop"
 NOTICE_ROOT=BUNDLE_NAME+"/Contents/Resources"
+CODE_SIGNATURE_DIRECTORY="Contents/_CodeSignature"
+CODE_RESOURCES=CODE_SIGNATURE_DIRECTORY+"/CodeResources"
 MAX_RECORD=64<<10
 ROLE="active-copy-launcher"
 HASH=re.compile(r"[a-f0-9]{64}")
@@ -85,6 +87,10 @@ def validate_record(encoded,identity):
         require(set(entry)=={"path","mode"} and entry["mode"]=="0755","Invalid desktop directory");directories.add(entry["path"])
     binary="Contents/MacOS/"+BINARY;by_name={e["path"]:e for e in files}
     require({"Contents/Info.plist","Contents/Resources/BUILD-INFO.json",binary}<=set(by_name),"Missing desktop entry identity")
+    signature_paths={name for name in names if name==CODE_SIGNATURE_DIRECTORY or name.startswith(CODE_SIGNATURE_DIRECTORY+"/")}
+    if signature_paths:
+        require(signature_paths=={CODE_SIGNATURE_DIRECTORY,CODE_RESOURCES} and CODE_SIGNATURE_DIRECTORY in directories and CODE_RESOURCES in by_name,
+                "Desktop code-signature resource layout differs")
     for entry in files:
         require(set(entry)=={"path","mode","bytes","sha256"} and entry["mode"]==("0755" if entry["path"]==binary else "0644") and type(entry["bytes"]) is int and 0<=entry["bytes"]<=64<<20 and type(entry["sha256"]) is str and HASH.fullmatch(entry["sha256"]) is not None,"Invalid desktop file seal")
         require(entry["path"] not in ("Contents/Resources/INSTALL-MANIFEST.json","Contents/Resources/SBOM.cdx.json"),"Embedded binary-bound desktop metadata forbidden")
@@ -109,7 +115,9 @@ def verify_bundle(app,encoded,identity):
         for evidence in json.loads(prop_map(c).get("accessweaver:license-evidence","[]")):
             name=evidence["path"];path=app/"Contents/Resources"/name
             require(digest(path.read_bytes())==evidence["sha256"],"Desktop notice differs");notices.add("Contents/Resources/"+name)
-    require({f["path"] for f in r["manifest"]["files"]}==notices|{"Contents/Info.plist","Contents/Resources/BUILD-INFO.json","Contents/MacOS/"+BINARY},"Unexpected desktop resource")
+    files={f["path"] for f in r["manifest"]["files"]}
+    # Bind the standard resource seal as bytes. Publisher verification is separate.
+    require(files-{CODE_RESOURCES}==notices|{"Contents/Info.plist","Contents/Resources/BUILD-INFO.json","Contents/MacOS/"+BINARY},"Unexpected desktop resource")
     return r
 
 
@@ -149,6 +157,22 @@ def inspect_component(package,encoded,identity,role,scripts_manifest,script_owne
     require([n.get("file") for n in info.findall("./scripts/preinstall")]==["./preinstall"] and [n.get("file") for n in info.findall("./scripts/postinstall")]==["./postinstall"] and len(info.findall("./scripts/*"))==2,"Desktop package phases differ")
     bundles=[n.get("id") for n in info.findall("./strict-identifier/bundle")];require(bundles==([DESKTOP_ID] if role=="application" else []),"Desktop component bundle role differs")
     return {"packageSHA256":digest(package),"recordSHA256":digest(encoded),"component":role,"packageIdentifier":package_id(role,encoded),"payloadFiles":len(files),"payloadDirectories":len(dirs),"helperSHA256":digest(scripts["preinstall"]["data"]),"helperMachO":helper,"scriptArchiveOwner":script_owner,"allPayloadPathsModesOwnersAndScriptHashesVerified":True,"targetExecutionPerformed":False,"publisherSignatureVerified":False,"productionQualificationComplete":False}
+
+
+def stage_application_payload(payload,package,encoded,identity,scripts_manifest,script_owner):
+    """Copy the exact checked app into a new private package staging directory."""
+    inspect_component(package,encoded,identity,"application",scripts_manifest,script_owner)
+    entries=cpio(inflate(flat_members(package)["Payload"],MAX_BYTES,31))
+    payload=Path(payload)
+    payload.mkdir(mode=0o700)
+    for name,item in sorted(entries.items()):
+        if not name:continue
+        target=payload/name
+        if item["directory"]:
+            target.mkdir(mode=item["mode"])
+        else:
+            with target.open("xb") as stream:stream.write(item["data"])
+        target.chmod(item["mode"])
 
 
 def package_sbom(package,identity,helper,launcher,payload_records,scripts_manifest,tool):
